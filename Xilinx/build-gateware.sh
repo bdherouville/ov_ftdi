@@ -28,22 +28,17 @@ if ! podman image exists "$IMAGE_NAME"; then
 fi
 
 # The container has no network, so submodules must be populated on the host.
-# Two URL oddities in the transitive submodule tree:
-#  - ov_ftdi/.gitmodules points migen at git://github.com/... which GitHub
-#    retired in 2021. Remap git:// -> https://.
-#  - misoc/.gitmodules has nested submodules (compiler_rt, libunwind) pointing
-#    at http://llvm.org/git/... which was retired when LLVM moved to GitHub
-#    in 2019. These belong to misoc's soft-CPU software runtime, which OV3
-#    does not use (OV3 is pure HDL, no soft CPU). So we init the top-level
-#    submodules only, without --recursive.
+# misoc/.gitmodules has nested submodules (compiler_rt, libunwind) pointing
+# at http://llvm.org/git/... which was retired when LLVM moved to GitHub in
+# 2019. These belong to misoc's soft-CPU software runtime, which OV3 does
+# not use (OV3 is pure HDL, no soft CPU). Init the top-level submodules
+# only, without --recursive.
 if [[ ! -f "$OV_FTDI/software/fpga/migen/setup.py" || \
       ! -f "$OV_FTDI/software/fpga/misoc/setup.py" ]]; then
     echo "info: initialising migen/misoc submodules in $OV_FTDI ..."
-    git -C "$OV_FTDI" \
-        -c url."https://github.com/".insteadOf="git://github.com/" \
-        submodule update --init \
-            software/fpga/migen \
-            software/fpga/misoc
+    git -C "$OV_FTDI" submodule update --init \
+        software/fpga/migen \
+        software/fpga/misoc
 fi
 
 license_args=()

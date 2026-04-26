@@ -165,7 +165,8 @@ exclude) so a stale committed UI can never leak into the image.
 
 ## License / provenance
 
-Gateware and hardware design from [openvizsla/ov_ftdi](https://github.com/openvizsla/ov_ftdi).
+Gateware and hardware design from [OpenVizslaTNG/ov_ftdi](https://github.com/OpenVizslaTNG/ov_ftdi),
+the active fork that succeeded the original `openvizsla/ov_ftdi`.
 libopenvizsla from [matwey/libopenvizsla](https://github.com/matwey/libopenvizsla).
 Everything new in this repo (supervisor, ovweb API, UI, container glue) is
 project-local.
