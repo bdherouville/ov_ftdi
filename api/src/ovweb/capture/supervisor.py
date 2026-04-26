@@ -238,14 +238,23 @@ class Supervisor:
     async def close(self) -> None:
         with self.state_lock:
             running = self.state.status in ("probing", "locked")
+        safe_to_close = True
         if running:
             try:
-                await self.stop()
+                r = await self.stop()
+                if not r.get("ok"):
+                    log.warning("supervisor close: stop() failed: %s",
+                                r.get("error"))
+                    safe_to_close = False
             except Exception:
                 log.exception("stop() during supervisor close failed")
-        # Defensive: if a capture was never torn down (e.g. crash path),
-        # still release the device.
-        self._device_close()
+                safe_to_close = False
+        # Only release the device if the dispatch thread actually exited.
+        # Calling ov_free while it's still inside libusb_handle_events trips
+        # libusb's mutex_destroy assertion (process abort). Process exit
+        # will reclaim the leaked device handle anyway.
+        if safe_to_close:
+            self._device_close()
         self.lib = None
 
     # ---- device ----
@@ -365,14 +374,39 @@ class Supervisor:
             target=run, name="ov-dispatch", daemon=True)
         self._capture_thread.start()
 
-    def _stop_capture_thread(self) -> None:
+    # Maximum time we'll wait for the libopenvizsla dispatch thread to honor
+    # ov_capture_breakloop. libusb_handle_events_timeout_completed inside
+    # cha_loop polls with a 1s timeout, so a healthy stop completes in <2s.
+    # Under heavy HS load (backpressured Python callback) it can be longer;
+    # 30s is a defensive ceiling.
+    _STOP_DEADLINE_SECONDS = 30.0
+
+    def _stop_capture_thread(self) -> bool:
+        """Drive the libopenvizsla dispatch thread to exit. Returns True if
+        the thread exited (caller may proceed to ov_free), False if it's
+        still alive after the bounded wait (caller MUST NOT call ov_free —
+        doing so trips libusb's mutex_destroy assertion and aborts the
+        process). Blocking; call from a worker thread.
+        """
         if self._capture_thread is None:
-            return
+            return True
         assert self.lib is not None and self._ov is not None
-        self.lib.ov_capture_breakloop(self._ov)
-        self._capture_thread.join(timeout=5.0)
-        self._capture_thread = None
-        self._callback = None
+        deadline = time.monotonic() + self._STOP_DEADLINE_SECONDS
+        while True:
+            self.lib.ov_capture_breakloop(self._ov)
+            self._capture_thread.join(timeout=0.5)
+            if not self._capture_thread.is_alive():
+                self._capture_thread = None
+                self._callback = None
+                return True
+            if time.monotonic() >= deadline:
+                log.error(
+                    "libopenvizsla dispatch thread did not exit %.0fs after "
+                    "ov_capture_breakloop; leaving the device claimed to "
+                    "avoid libusb mutex_destroy abort. Restart ovweb to "
+                    "recover.", self._STOP_DEADLINE_SECONDS,
+                )
+                return False
 
     # ---- public async API ----
 
@@ -429,7 +463,19 @@ class Supervisor:
                         break
 
             if not locked:
-                self._stop_capture_thread()
+                # The probe didn't lock; shut down the dispatch thread so
+                # the next speed attempt can re-arm it. Offload because the
+                # bounded wait inside _stop_capture_thread can take seconds
+                # under contention. If it wedges, bail out — the device is
+                # in unknown state and continuing would risk ov_free racing.
+                if not await asyncio.to_thread(self._stop_capture_thread):
+                    with self.state_lock:
+                        self.state.status = "error"
+                        self.state.last_error = (
+                            "dispatch thread wedged during speed probe; "
+                            "restart ovweb to recover"
+                        )
+                    return {"ok": False, "error": self.state.last_error}
                 continue
 
             # SOF seen. Commit: publish pcap global header first, then flip
@@ -459,17 +505,26 @@ class Supervisor:
             was = self.state.status
         if was not in ("probing", "locked"):
             return {"ok": False, "error": f"not running (status={was})"}
-        self._stop_capture_thread()
-        with self.state_lock:
-            self.state.status = "idle"
-            self.state.locked_speed = None
+        # _stop_capture_thread blocks for up to _STOP_DEADLINE_SECONDS;
+        # offload so the event loop stays responsive.
+        safe_to_close = await asyncio.to_thread(self._stop_capture_thread)
         self.broadcaster.reset_header()
-        # Release the USB device between sessions so another process (or a
-        # future ov-api restart) can claim it without racing against us. The
-        # FPGA bitstream gets re-sent on next ov_open which adds ~100 ms but
-        # keeps the lifecycle clean.
-        self._device_close()
-        return {"ok": True}
+        if safe_to_close:
+            with self.state_lock:
+                self.state.status = "idle"
+                self.state.locked_speed = None
+            # Release the USB device between sessions so another process (or
+            # a future ov-api restart) can claim it without racing against
+            # us. The FPGA bitstream gets re-sent on next ov_open which adds
+            # ~100 ms but keeps the lifecycle clean.
+            self._device_close()
+            return {"ok": True}
+        wedged_msg = ("dispatch thread wedged; device left claimed to avoid "
+                      "libusb mutex_destroy abort, restart ovweb to recover")
+        with self.state_lock:
+            self.state.status = "error"
+            self.state.last_error = wedged_msg
+        return {"ok": False, "error": wedged_msg}
 
     def status_dict(self) -> dict:
         with self.state_lock:
